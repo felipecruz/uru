@@ -3,13 +3,13 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from agent2.core import Backend, back_and_forth, chat, direct, main_sub, totals
+from uru.core import Backend, back_and_forth, chat, direct, main_sub, totals
 
 A = Backend("http://a.invalid/v1", "main", "k")
 B = Backend("http://b.invalid/v1", "sub", "k")
 
 
-class Agent2Tests(TestCase):
+class UruTests(TestCase):
     def test_chat_retries_temporary_capacity_rejection(self):
         response = io.BytesIO(
             b'{"choices":[{"message":{"content":"OK"}}],"usage":{"total_tokens":2}}'
@@ -19,9 +19,9 @@ class Agent2Tests(TestCase):
         )
         with (
             patch(
-                "agent2.core.request.urlopen", side_effect=[rejected, response]
+                "uru.core.request.urlopen", side_effect=[rejected, response]
             ) as upstream,
-            patch("agent2.core.time.sleep") as sleep,
+            patch("uru.core.time.sleep") as sleep,
         ):
             answer, usage = chat(A, [{"role": "user", "content": "Hi"}])
         self.assertEqual((answer, usage["total_tokens"]), ("OK", 2))
@@ -37,7 +37,7 @@ class Agent2Tests(TestCase):
             ]
         )
         with patch(
-            "agent2.core.chat",
+            "uru.core.chat",
             side_effect=lambda b, m: (next(answers), {"total_tokens": 3}),
         ):
             answer, trace, status = main_sub("What is 2+2?", A, B, 1)
@@ -53,7 +53,7 @@ class Agent2Tests(TestCase):
             ("4", {}),
             ('{"action":"accept","content":"4"}', {}),
         ]
-        with patch("agent2.core.chat", side_effect=responses):
+        with patch("uru.core.chat", side_effect=responses):
             answer, trace, status = main_sub("What is 2+2?", A, B, 1, max_attempts=2)
         self.assertEqual((answer, status), ("4", "accepted"))
         self.assertEqual(
@@ -69,11 +69,72 @@ class Agent2Tests(TestCase):
             ("5", {}),
             ('{"action":"reject","content":"Check the addition"}', {}),
         ]
-        with patch("agent2.core.chat", side_effect=responses) as chat:
+        with patch("uru.core.chat", side_effect=responses) as chat:
             answer, _, status = main_sub("What is 2+2?", A, B, max_attempts=1)
         self.assertEqual(status, "gave_up")
         self.assertIn("Check the addition", answer)
         self.assertEqual(chat.call_count, 3)
+
+    def test_main_sub_scopes_assignments_and_keeps_results(self):
+        responses = [
+            ('{"action":"delegate","content":"Derive the numerator"}', {}),
+            ("Numerator is 8", {}),
+            ('{"action":"delegate","content":"Derive the denominator"}', {}),
+            ("Denominator is 1/3", {}),
+            ('{"action":"accept","content":"24"}', {}),
+        ]
+        with patch("uru.core.chat", side_effect=responses) as upstream:
+            answer, trace, _ = main_sub(
+                "Solve the original puzzle",
+                A,
+                B,
+                main_instructions="Split the calculation",
+                sub_instructions="Use exact fractions",
+            )
+        self.assertEqual(answer, "24")
+        for index, assignment in [
+            (1, "Derive the numerator"),
+            (3, "Derive the denominator"),
+        ]:
+            self.assertEqual(
+                upstream.call_args_list[index].args[1],
+                [
+                    {"role": "system", "content": "Use exact fractions"},
+                    {
+                        "role": "user",
+                        "content": f"Complete this delegated assignment: {assignment}",
+                    },
+                ],
+            )
+        self.assertIn("Numerator is 8", trace[-1]["prompt"])
+        self.assertIn("Denominator is 1/3", trace[-1]["prompt"])
+        self.assertEqual(trace[-1]["instructions"], "Split the calculation")
+
+    def test_back_and_forth_reviewer_gets_original_task_and_draft(self):
+        responses = [("draft", {}), ("critique", {}), ("revision", {}), ("final", {})]
+        with patch("uru.core.chat", side_effect=responses) as upstream:
+            _, trace, _ = back_and_forth(
+                "Solve the original puzzle",
+                A,
+                B,
+                1,
+                main_instructions="Show your arithmetic",
+                sub_instructions="Check every digit",
+            )
+        messages = [call.args[1] for call in upstream.call_args_list]
+        self.assertEqual(
+            [call[0]["content"] for call in messages],
+            [
+                "Show your arithmetic",
+                "Check every digit",
+                "Show your arithmetic",
+                "Show your arithmetic",
+            ],
+        )
+        self.assertEqual(messages[1][0]["role"], "system")
+        self.assertIn("Solve the original puzzle", messages[1][1]["content"])
+        self.assertIn("Current draft: draft", messages[1][1]["content"])
+        self.assertEqual(trace[1]["instructions"], "Check every digit")
 
     def test_main_budget_exhaustion_is_a_recorded_giveup(self):
         responses = [
@@ -83,7 +144,7 @@ class Agent2Tests(TestCase):
             ('{"action":"delegate","content":"Try again"}', {}),
             ('{"action":"delegate","content":"Try again"}', {}),
         ]
-        with patch("agent2.core.chat", side_effect=responses):
+        with patch("uru.core.chat", side_effect=responses):
             answer, trace, status = main_sub("What is 2+2?", A, B, 1, max_attempts=2)
         self.assertEqual(status, "gave_up")
         self.assertIn("decision budget", answer)
@@ -100,7 +161,7 @@ class Agent2Tests(TestCase):
                 main_sub("q", A, B, max_attempts=attempts)
 
     def test_back_and_forth_call_bound(self):
-        with patch("agent2.core.chat", side_effect=[(str(i), {}) for i in range(6)]):
+        with patch("uru.core.chat", side_effect=[(str(i), {}) for i in range(6)]):
             answer, trace, status = back_and_forth("q", A, B, 2)
         self.assertEqual(answer, "5")
         self.assertEqual(len(trace), 6)
@@ -110,9 +171,14 @@ class Agent2Tests(TestCase):
         )
 
     def test_direct_is_one_call(self):
-        with patch("agent2.core.chat", return_value=("answer", {})):
+        with patch("uru.core.chat", return_value=("answer", {})) as upstream:
             answer, trace, status = direct("q", A)
         self.assertEqual((answer, status, len(trace)), ("answer", "completed", 1))
+        upstream.assert_called_once_with(
+            A,
+            [{"role": "user", "content": "User request: q\nReturn the final answer."}],
+        )
+        self.assertNotIn("instructions", trace[0])
 
     def test_limits(self):
         with self.assertRaises(ValueError):

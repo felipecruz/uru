@@ -63,17 +63,31 @@ def chat(backend: Backend, messages: list[dict]) -> tuple[str, dict]:
         raise UpstreamError(type(exc).__name__) from exc
 
 
-def _ask(backend: Backend, role: str, prompt: str, trace: list[dict]) -> str:
-    answer, usage = chat(backend, [{"role": "user", "content": prompt}])
-    trace.append({"role": role, "prompt": prompt, "answer": answer, "usage": usage})
+def _ask(
+    backend: Backend, role: str, prompt: str, trace: list[dict], instructions: str
+) -> str:
+    messages = []
+    entry = {"role": role, "prompt": prompt}
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+        entry["instructions"] = instructions
+    messages.append({"role": "user", "content": prompt})
+    answer, usage = chat(backend, messages)
+    trace.append({**entry, "answer": answer, "usage": usage})
     return answer
 
 
-def direct(question: str, main: Backend) -> tuple[str, list[dict], str]:
+def direct(
+    question: str, main: Backend, *, main_instructions: str = ""
+) -> tuple[str, list[dict], str]:
     """Ask the main model once."""
     trace = []
     answer = _ask(
-        main, "main", f"User request: {question}\nReturn the final answer.", trace
+        main,
+        "main",
+        f"User request: {question}\nReturn the final answer.",
+        trace,
+        main_instructions,
     )
     return answer, trace, "completed"
 
@@ -85,6 +99,8 @@ def main_sub(
     max_delegations: int = 2,
     *,
     max_attempts: int = 2,
+    main_instructions: str = "",
+    sub_instructions: str = "",
 ) -> tuple[str, list[dict], str]:
     """Delegate tasks and retry rejected answers within a shared attempt budget."""
     if not 0 <= max_delegations <= 8:
@@ -93,24 +109,32 @@ def main_sub(
         raise ValueError("max_attempts must be an integer from 1 to 8")
 
     trace = []
-    feedback = "No submodel answer yet."
+    previous_results = []
+    budget_notice = ""
     delegations = 0
     attempts = 0
     task = None
     sub_answer = ""
     for _ in range(max_attempts + 2):
+        results = "\n".join(previous_results)
+        if task is not None:
+            results += f"\nCurrent assignment: {task}\nResult: {sub_answer}"
         prompt = (
-            f"User request: {question}\nSubmodel feedback: {feedback}\n"
+            f"User request: {question}\n"
+            f"Delegated results: {results or 'No subagent result yet.'}\n"
+            f"{budget_notice}"
             f"Delegations used: {delegations}/{max_delegations}. "
             f"Submodel attempts used: {attempts}/{max_attempts}. "
             "Return ONLY JSON with action and content. Action must be delegate, "
-            "accept, reject, or giveup. delegate: content is a new task for the "
-            "submodel. accept: content is the final answer. reject: content is "
+            "accept, reject, or giveup. delegate: content is a self-contained "
+            "assignment with the context the subagent needs. The original request "
+            "is only available to you. accept: content is your final answer, "
+            "using delegated results as needed. reject: content is "
             "feedback for retrying the current delegated task. Reject only after "
             "receiving a submodel answer. "
             "giveup: content explains why no answer is possible."
         )
-        raw = _ask(main, "main", prompt, trace)
+        raw = _ask(main, "main", prompt, trace, main_instructions)
         try:
             decision = json.loads(raw)
         except ValueError as exc:
@@ -137,12 +161,16 @@ def main_sub(
                     "gave_up",
                 )
             retry_context = (
-                f"Previous submodel answer: {sub_answer}\nMain's feedback: {content}\n"
+                f"\nPrevious submodel answer: {sub_answer}\nMain's feedback: {content}"
             )
         elif action == "delegate":
             if delegations >= max_delegations or attempts >= max_attempts:
-                feedback = "Delegation or attempt limit reached; accept or giveup."
+                budget_notice = (
+                    "Delegation or attempt limit reached; accept or giveup.\n"
+                )
                 continue
+            if task is not None:
+                previous_results.append(f"Assignment: {task}\nResult: {sub_answer}")
             delegations += 1
             task = content
             retry_context = ""
@@ -152,15 +180,22 @@ def main_sub(
         sub_answer = _ask(
             sub,
             "sub",
-            f"Task delegated by main model: {task}\nOriginal user request: {question}\n{retry_context}",
+            f"Complete this delegated assignment: {task}{retry_context}",
             trace,
+            sub_instructions,
         )
-        feedback = sub_answer
+        budget_notice = ""
     return "Main model exceeded decision budget", trace, "gave_up"
 
 
 def back_and_forth(
-    question: str, first: Backend, second: Backend, rounds: int = 2
+    question: str,
+    first: Backend,
+    second: Backend,
+    rounds: int = 2,
+    *,
+    main_instructions: str = "",
+    sub_instructions: str = "",
 ) -> tuple[str, list[dict], str]:
     """Run exactly ``rounds`` A→B→A cycles, then ask A for the final answer."""
     if not 1 <= rounds <= 8:
@@ -168,7 +203,11 @@ def back_and_forth(
 
     trace = []
     draft = _ask(
-        first, "first", f"User request: {question}\nProduce an initial draft.", trace
+        first,
+        "first",
+        f"User request: {question}\nProduce an initial draft.",
+        trace,
+        main_instructions,
     )
     for i in range(rounds):
         critique = _ask(
@@ -177,6 +216,7 @@ def back_and_forth(
             f"User request: {question}\nCurrent draft: {draft}\n"
             f"Cycle {i + 1}/{rounds}. Critique and propose improvements.",
             trace,
+            sub_instructions,
         )
         draft = _ask(
             first,
@@ -184,12 +224,14 @@ def back_and_forth(
             f"User request: {question}\nCurrent draft: {draft}\n"
             f"Second model feedback: {critique}\nRevise your draft.",
             trace,
+            main_instructions,
         )
     final = _ask(
         first,
         "first",
         f"User request: {question}\nFinal draft: {draft}\nReturn the final answer only.",
         trace,
+        main_instructions,
     )
     return final, trace, "completed"
 

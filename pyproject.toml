@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent2"
-version = "0.1.0"
-description = "A research toolkit for bounded, traceable agent composability and orchestration"
+name = "uru-compose"
+version = "0.0.1"
+description = "An Agent from Agents. A research toolkit for bounded, traceable agent orchestration."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -17,10 +17,10 @@ classifiers = [
 ]
 
 [project.scripts]
-agent2-server = "agent2.server:main"
+uru-server = "uru.server:main"
 
 [tool.setuptools.packages.find]
-include = ["agent2"]
+include = ["uru"]
 
 [tool.ruff.lint]
 extend-select = ["I"]

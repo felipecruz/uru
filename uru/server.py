@@ -1,4 +1,4 @@
-"""Local, non-streaming OpenAI-compatible facade for agent2."""
+"""Local, non-streaming OpenAI-compatible facade for uru."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .core import Backend, UpstreamError, back_and_forth, direct, main_sub, totals
 
-MODELS = {"agent2-direct", "agent2-main-sub", "agent2-back-and-forth"}
+MODELS = {"uru-direct", "uru-main-sub", "uru-back-and-forth"}
 
 
 def backends() -> tuple[Backend, Backend]:
@@ -31,7 +31,7 @@ def backends() -> tuple[Backend, Backend]:
             int(os.environ.get(prefix + "_TIMEOUT", "60")),
         )
 
-    return make("AGENT2_MAIN"), make("AGENT2_SUB")
+    return make("URU_MAIN"), make("URU_SUB")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -52,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "object": "list",
                 "data": [
-                    {"id": model, "object": "model", "owned_by": "agent2"}
+                    {"id": model, "object": "model", "owned_by": "uru"}
                     for model in sorted(MODELS)
                 ],
             }
@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if (
                 self.headers.get("Authorization")
-                != "Bearer " + os.environ["AGENT2_API_KEY"]
+                != "Bearer " + os.environ["URU_API_KEY"]
             ):
                 return self.send_json({"error": "unauthorized"}, 401)
             length = int(self.headers.get("Content-Length", "0"))
@@ -74,13 +74,21 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             model = data.get("model")
             messages = data.get("messages")
-            rounds = data.get("rounds", int(os.environ.get("AGENT2_ROUNDS", "2")))
+            rounds = data.get("rounds", int(os.environ.get("URU_ROUNDS", "2")))
             if model not in MODELS or data.get("stream", False):
                 raise ValueError("Unsupported model or streaming request")
             if not isinstance(messages, list) or not messages:
                 raise ValueError("messages must be a nonempty list")
             if type(rounds) is not int:
                 raise ValueError("rounds must be an integer")
+            main_instructions = data.get("main_instructions", "")
+            sub_instructions = data.get("sub_instructions", "")
+            if not isinstance(main_instructions, str) or not isinstance(
+                sub_instructions, str
+            ):
+                raise ValueError(
+                    "main_instructions and sub_instructions must be strings"
+                )
             question = "\n".join(
                 str(message.get("content", ""))
                 for message in messages
@@ -91,22 +99,31 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("User content required")
 
             main, sub = backends()
-            if model == "agent2-direct":
-                answer, trace, outcome = direct(question, main)
-            elif model == "agent2-main-sub":
+            if model == "uru-direct":
+                answer, trace, outcome = direct(
+                    question, main, main_instructions=main_instructions
+                )
+            elif model == "uru-main-sub":
                 max_attempts = data.get("max_attempts")
                 if "max_attempts" not in data:
-                    max_attempts = int(os.environ.get("AGENT2_MAX_ATTEMPTS", "2"))
+                    max_attempts = int(os.environ.get("URU_MAX_ATTEMPTS", "2"))
                 answer, trace, outcome = main_sub(
                     question,
                     main,
                     sub,
                     max_delegations=rounds,
                     max_attempts=max_attempts,
+                    main_instructions=main_instructions,
+                    sub_instructions=sub_instructions,
                 )
             else:
                 answer, trace, outcome = back_and_forth(
-                    question, main, sub, rounds=rounds
+                    question,
+                    main,
+                    sub,
+                    rounds=rounds,
+                    main_instructions=main_instructions,
+                    sub_instructions=sub_instructions,
                 )
             self.send_json(
                 {
@@ -122,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     ],
                     "usage": totals(trace),
-                    "agent2": {"outcome": outcome, "trace": trace},
+                    "uru": {"outcome": outcome, "trace": trace},
                 }
             )
         except (ValueError, KeyError, TypeError) as exc:
@@ -133,15 +150,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Serve agent2 patterns over a local chat API"
+        description="Serve uru patterns over a local chat API"
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8770)
     args = parser.parse_args()
-    if not os.environ.get("AGENT2_API_KEY"):
-        parser.error("AGENT2_API_KEY required")
+    if not os.environ.get("URU_API_KEY"):
+        parser.error("URU_API_KEY required")
     backends()
-    print(f"agent2 listening on http://{args.host}:{args.port}/v1", flush=True)
+    print(f"uru listening on http://{args.host}:{args.port}/v1", flush=True)
     ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 
 
